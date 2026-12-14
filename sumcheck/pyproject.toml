@@ -1,7 +1,7 @@
 [project]
-name = "assignment0"
+name = "sumcheck-prover"
 version = "0.0.0"
-description = "Assignment 0: Negacyclic NTT in JAX"
+description = "Sumcheck over finite fields in JAX"
 requires-python = ">=3.11"
 dependencies = [
     "jax[cpu]",

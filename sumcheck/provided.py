@@ -145,7 +145,7 @@ def expression_round_trace(expression_index: int, *, case_id: str | None = None)
     except ImportError as exc:
         raise RuntimeError(
             "Could not import tests.data_loader. "
-            "Run from the assignment2 repository root."
+            "Run from the sumcheck/ directory."
         ) from exc
 
     expression = [list(term) for term in EXPRESSIONS[expression_index]]
