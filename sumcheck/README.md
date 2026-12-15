@@ -55,6 +55,17 @@ The figures also come from the project report.
 These are averages over several test cases, so the GPU column differs from the
 medians above. The GPU pulls ahead only for the heavier expressions.
 
+## Finding: Montgomery vs. `%`
+
+Montgomery multiplication did not give an overall speedup, and it was
+consistently slower for one expression on the GPU: `a*b + c` at N = 2^20 took
+9.9 to 10.7 ms, compared with 6.2 to 7.5 ms using `%` (four runs of each).
+
+This comparison was run separately from the report's results above, on the same
+model of GPU (RTX 4060 laptop, WSL2), taking the median over five test cases.
+The other expressions were compared only once. `a*b*c` was faster with
+Montgomery at N = 2^20 (8.8 vs. 9.9 ms); the rest were about the same or slower.
+
 ## Run it
 
 ```bash
