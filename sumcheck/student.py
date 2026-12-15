@@ -21,14 +21,13 @@ jax.config.update("jax_enable_x64", True)
 #   It is called exactly ONCE per variable for the challenge fold only
 #   (unavoidable — challenge is an arbitrary field element).
 #
-# IDEA 2 — Montgomery multiplication: replace % q (integer division) with
-#   multiply + shift + conditional subtract — no hardware divide.
-#   Requires q fixed at JIT time (fine — sumcheck always uses one prime).
-#   Tables are kept in NORMAL (non-Montgomery) form; Montgomery is used only
-#   at the point of inter-variable multiplication inside eval_at_t.
-#   All inner products use Montgomery — no % q anywhere in the hot path.
+# IDEA 2 — Montgomery multiplication: products of table values are reduced
+#   with multiplies, shifts and one conditional subtract instead of % q.
+#   Each table is converted to Montgomery form (v*R mod q) once, before round 0.
+#   Addition, slopes and the challenge fold are linear (the challenge stays in
+#   normal form), so tables remain in Montgomery form for every round.
+#   Round evaluations are converted back to normal form on the way out.
 # =============================================================================
-
 
 # -----------------------------------------------------------------------------
 # Montgomery setup
@@ -65,11 +64,13 @@ def make_mont_mul(q: int):
 
     @jax.jit
     def mont_mul(a, b):
-        a64 = a.astype(jnp.uint64)
-        b64 = b.astype(jnp.uint64)
-        t   = a64 * b64
-        m   = (t * q_inv64) & MASK          # mod R via bitmask
-        u   = (t + m * q64) >> jnp.uint64(32)  # div R via shift
+        t    = a.astype(jnp.uint64) * b.astype(jnp.uint64)
+        m    = (t * q_inv64) & MASK              # mod R via bitmask
+        mq   = m * q64
+        # (t + m*q) / R, computed from the high halves: the direct sum can
+        # overflow uint64 for q above about 2^31. The low halves add to 0 or R.
+        carry = ((t & MASK) != 0).astype(jnp.uint64)
+        u     = (t >> jnp.uint64(32)) + (mq >> jnp.uint64(32)) + carry
         return jnp.where(u >= q64, u - q64, u).astype(jnp.uint32)
 
     @jax.jit
@@ -161,14 +162,13 @@ def mle_update(zero_eval, one_eval, target_eval, *, q, bit_width=32):
 # Core kernel factory — closes over mont_mul, to_mont, and q so JAX can JIT it
 # -----------------------------------------------------------------------------
 
-def make_compute_round_evaluations(mont_mul, to_mont, q_arr):
+def make_compute_round_evaluations(mont_mul, from_mont, q_arr):
     """
-    Factory that closes over mont_mul, to_mont (JIT functions) and q_arr.
+    Factory that closes over mont_mul, from_mont (JIT functions) and q_arr.
     Returns a JIT-compiled kernel with those baked in.
 
-    Tables are stored in NORMAL form. Montgomery conversion happens only at
-    the point of inter-variable multiplication, so single-variable terms and
-    the final sum are all in normal (non-Montgomery) domain.
+    Input tables and slopes are in Montgomery form. The returned round
+    evaluations are in normal form.
     """
     q64 = q_arr.astype(jnp.uint64)
 
@@ -184,22 +184,14 @@ def make_compute_round_evaluations(mont_mul, to_mont, q_arr):
 
         slope = (o - z) mod q, computed once per variable outside this fn.
 
-        Tables are in NORMAL form. For inter-variable products we convert each
-        value to Montgomery form on-the-fly with to_mont, multiply with
-        mont_mul (which yields a normal-form result: Mont(a)*Mont(b)*R^-1 = a*b*R mod q,
-        so we need one from_mont at the end of each multi-variable chain).
-
-        Actually the cleanest approach: use plain uint64 multiply + % q for
-        the product chain — Montgomery is only beneficial when the division
-        cost dominates, and here we already eliminated it from the hot path
-        via the linear extrapolation. Use a simple uint64 fused multiply-mod
-        for correctness and clarity.
+        mont_mul(aR, bR) = abR, so a product chain stays in Montgomery form and
+        terms of different degree (such as a*b and c) can be added directly.
         """
         var_names = list(slopes.keys())
 
         # Build value table per variable: shape (degree+1, half_len)
         # using repeated addition — the linear extrapolation without multiply.
-        # Inputs (zs, os, slopes) are all in NORMAL (non-Montgomery) form.
+        # Inputs (zs, os, slopes) are all in Montgomery form.
         var_vals = {}
         for var in var_names:
             z     = zs[var]
@@ -216,14 +208,12 @@ def make_compute_round_evaluations(mont_mul, to_mont, q_arr):
         def eval_at_t(t_idx):
             total_u64 = jnp.zeros((half_len,), dtype=jnp.uint64)
             for term in expression:
-                # Compute product of variables in this term using plain
-                # uint64 arithmetic (no Montgomery) — values are normal form.
-                product_u64 = var_vals[term[0]][t_idx].astype(jnp.uint64)
+                product = var_vals[term[0]][t_idx]
                 for var_name in term[1:]:
-                    v = var_vals[var_name][t_idx].astype(jnp.uint64)
-                    product_u64 = (product_u64 * v) % q64
-                total_u64 = total_u64 + product_u64
-            return (jnp.sum(total_u64) % q64).astype(jnp.uint32)
+                    product = mont_mul(product, var_vals[var_name][t_idx])
+                total_u64 = total_u64 + product.astype(jnp.uint64)
+            # One reduction of the final sum, then leave Montgomery form.
+            return from_mont((jnp.sum(total_u64) % q64).astype(jnp.uint32))
 
         return jax.vmap(eval_at_t)(jnp.arange(degree + 1, dtype=jnp.int32))
 
@@ -244,14 +234,13 @@ def sumcheck_32(eval_tables, *, q, expression, challenges, num_rounds):
     # Build Montgomery functions with q baked in
     mont_mul, to_mont, from_mont = make_mont_mul(q_int)
 
-    # Build the round-eval kernel with mont_mul, to_mont, and q closed over
-    _compute_round_evals = make_compute_round_evaluations(mont_mul, to_mont, q_arr)
+    # Build the round-eval kernel with mont_mul, from_mont, and q closed over
+    _compute_round_evals = make_compute_round_evaluations(mont_mul, from_mont, q_arr)
 
-    # Store tables in NORMAL form — no pre-conversion to Montgomery.
-    # Montgomery is only used inside eval_at_t at the point of multiplication.
+    # Convert the tables used by the expression to Montgomery form, once.
     current_tables = {
-        k: jnp.array(v, dtype=jnp.uint32)
-        for k, v in eval_tables.items()
+        name: to_mont(jnp.array(eval_tables[name], dtype=jnp.uint32))
+        for name in all_vars
     }
 
     round_evals_list = []
@@ -270,7 +259,7 @@ def sumcheck_32(eval_tables, *, q, expression, challenges, num_rounds):
 
         # Compute slopes ONCE per variable per round (THE HINT)
         # This is the only subtraction — done once, not (degree+1) times.
-        # zs and os are in normal form, so slopes are too.
+        # zs and os are in Montgomery form, so slopes are too.
         slopes = {
             var: ((os[var].astype(jnp.int64) - zs[var].astype(jnp.int64)
                    + q_int) % q_int).astype(jnp.uint32)
@@ -287,7 +276,8 @@ def sumcheck_32(eval_tables, *, q, expression, challenges, num_rounds):
 
             # Challenge fold: mle_update_32 called ONCE per round total
             # (batched across all variables — one kernel, not V kernels).
-            # zs and os are normal form, challenge is a field element — correct.
+            # zs and os are in Montgomery form and the challenge is in normal
+            # form, so the folded tables stay in Montgomery form.
             z_stack = jnp.stack([zs[n] for n in all_vars])   # (V, half_len)
             o_stack = jnp.stack([os[n] for n in all_vars])   # (V, half_len)
             updated = mle_update_32(z_stack, o_stack, challenge, q=q_arr)

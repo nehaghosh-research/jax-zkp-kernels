@@ -15,18 +15,16 @@ polynomials over a 32-bit prime field. Challenges are supplied up front.
 - **Batched fold:** all tables are folded by the round challenge in one call.
 - **JIT:** the round-evaluation kernel is compiled with the expression, degree
   and table size as static arguments.
-
-Products are reduced with `uint64` arithmetic and `%`. Montgomery helpers are
-defined but not used in the round evaluation.
+- **Montgomery multiplication:** tables are converted to Montgomery form once,
+  products are reduced without `%`, and round evaluations are converted back.
+  The reduction is overflow-safe for the 32-bit primes in the test data.
 
 Only the 32-bit path is implemented; 64-bit and 128-bit are not.
 
 ## Results
 
 Hardware: NVIDIA RTX 4060 (laptop) and CPU, under WSL2. Benchmarked with
-8 timed runs after 3 warmup runs. The project report describes Montgomery
-multiplication for products, which differs from the current code, so these
-timings may come from an earlier revision.
+8 timed runs after 3 warmup runs. The results below are those reported in the project report.
 
 ### GPU median runtime, ms (throughput, Mpts/s)
 
@@ -43,8 +41,7 @@ At N = 2^4, runtime is almost entirely GPU launch overhead.
 
 ![Median runtime by expression at three problem sizes](figures/runtime-by-expression.png)
 
-The "Montgomery" label in the figure titles comes from the report; see the note
-above.
+The figures also come from the project report.
 
 ### CPU vs. GPU at N = 2^16 (average ms across test cases)
 
