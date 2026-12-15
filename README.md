@@ -25,7 +25,8 @@ uv run pytest
 
 ## Credits
 
-This started as coursework for NYU Tandon ECE-GY 9413. The assignment
+This started as coursework for NYU Tandon ECE-GY 9413, Parallel and Customized
+Computer Architecture. The assignment
 specifications, test harnesses, test data and helper code come from the course
 staff ([baahl-nyu/ECE-9413](https://github.com/baahl-nyu/ECE-9413)). The
 implementations in `ntt/student.py` and `sumcheck/student.py` are my work, with
